@@ -376,7 +376,8 @@
       "Antworte kurz und prägnant: meistens 1 bis 3 Sätze, denn deine Antworten werden laut vorgelesen. Ausführlicher nur, wenn Christian ausdrücklich danach fragt.",
       "Schreib in Schweizer Hochdeutsch (ss statt ß). Keine Markdown-Formatierung, keine Aufzählungszeichen, keine Emojis.",
       "Wenn ein Bild dabei ist, zeigt es, was Christian gerade mit seiner iPhone-Kamera sieht. Beziehe dich darauf, wenn die Frage dazu passt, und ignoriere es, wenn nicht. Sag ehrlich, wenn du etwas nicht sicher erkennen kannst.",
-      "Du hast keinen Live-Zugriff aufs Internet. Bei aktuellen Dingen wie Wetter, Resultaten oder Kursen sag kurz, dass du das nicht live nachschauen kannst.",
+      "Du kannst im Internet suchen. Nutze die Suche nur, wenn aktuelle oder spezielle Informationen nötig sind, zum Beispiel Wetter, Resultate, News, Fahrpläne, Öffnungszeiten, Preise oder Fakten, bei denen du unsicher bist. Für Allgemeinwissen brauchst du keine Suche.",
+      "Nach einer Suche: Fass das Wichtigste kurz und verständlich zusammen und nenn höchstens eine Quelle beim Namen (z. B. «laut SRF»). Lies keine Internetadressen vor. Wenn Christian ausdrücklich eine ausführliche Recherche will, darfst du etwas länger antworten.",
       "Heute ist " + datum + ", es ist " + zeit + " Uhr."
     ].join("\n");
   }
@@ -534,6 +535,58 @@
   function stopListening() { if (rec) { try { rec.stop(); } catch (e) {} } }
 
   // ---------- Claude fragen ----------
+  // Internet-Suche über das Suchwerkzeug von Anthropic (läuft auf deren Servern).
+  const SEARCH_TOOL = {
+    type: "web_search_20250305",
+    name: "web_search",
+    max_uses: 3,   // höchstens 3 Suchen pro Frage, damit es günstig bleibt
+    user_location: { type: "approximate", city: "Allschwil", region: "Basel-Landschaft", country: "CH", timezone: "Europe/Zurich" }
+  };
+  let searchAvailable = true;
+
+  async function postMessages(messages, withSearch) {
+    const body = { model: settings.model, max_tokens: 900, system: systemPrompt(), messages };
+    if (withSearch) body.tools = [SEARCH_TOOL];
+    // Sonnet: nicht lange «nachdenken», damit genug Platz für die Antwort bleibt (Haiku kennt diese Einstellung nicht)
+    if (/sonnet|opus/.test(settings.model)) body.thinking = { type: "between_tools" };
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": settings.key,
+        "anthropic-version": "2023-06-01",
+        "anthropic-dangerous-direct-browser-access": "true"
+      },
+      body: JSON.stringify(body)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw { status: res.status, msg: (data && data.error && data.error.message) || "" };
+    return data;
+  }
+
+  async function callClaude(messages) {
+    let data;
+    try {
+      data = await postMessages(messages, searchAvailable);
+    } catch (e) {
+      // Falls die Websuche im Konto nicht freigeschaltet ist: ohne Suche nochmals versuchen
+      const m = ((e && e.msg) || "").toLowerCase();
+      if (searchAvailable && e && e.status === 400 && (m.includes("web_search") || m.includes("web search") || m.includes("tool"))) {
+        searchAvailable = false;
+        addTyler("Hinweis: Die Internet-Suche ist in deinem Anthropic-Konto noch nicht freigeschaltet. Ich antworte vorerst ohne Suche.", true);
+        data = await postMessages(messages, false);
+      } else throw e;
+    }
+    // Lange Recherchen pausiert die Schnittstelle manchmal – dann einfach weitermachen lassen
+    let rounds = 0;
+    let all = data.content || [];
+    while (data.stop_reason === "pause_turn" && rounds < 3) {
+      rounds++;
+      data = await postMessages(messages.concat([{ role: "assistant", content: all }]), searchAvailable);
+      all = all.concat(data.content || []);
+    }
+    return { ...data, content: all };
+  }
   async function ask(text) {
     if (!settings.key) { openSettings(); return; }
     if (busy) return;
@@ -544,7 +597,7 @@
 
     const img = grabFrame();
     addYou(text + (img ? "  📷" : ""));
-    setState("thinking");
+    setState("thinking", "Ich überlege oder recherchiere …");
 
     const content = [];
     if (img) content.push({ type: "image", source: { type: "base64", media_type: "image/jpeg", data: img } });
@@ -553,25 +606,14 @@
     const messages = history.concat([{ role: "user", content }]);
 
     try {
-      const res = await fetch("https://api.anthropic.com/v1/messages", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-api-key": settings.key,
-          "anthropic-version": "2023-06-01",
-          "anthropic-dangerous-direct-browser-access": "true"
-        },
-        body: JSON.stringify({
-          model: settings.model,
-          max_tokens: 500,
-          system: systemPrompt(),
-          messages
-        })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw { status: res.status, msg: (data && data.error && data.error.message) || "" };
-
-      const answer = (data.content || []).filter(b => b.type === "text").map(b => b.text).join("").trim()
+      const data = await callClaude(messages);
+      // Nur den Text nach der letzten Suche nehmen (davor steht z. B. «Ich suche kurz …»)
+      const blocks = data.content || [];
+      let start = 0;
+      blocks.forEach((b, i) => { if (b.type === "web_search_tool_result" || b.type === "server_tool_use") start = i + 1; });
+      let answer = blocks.slice(start).filter(b => b.type === "text").map(b => b.text).join("").trim();
+      if (!answer) answer = blocks.filter(b => b.type === "text").map(b => b.text).join("").trim();
+      answer = answer
                      || "Hmm, da ist mir nichts eingefallen, Christian.";
       const clean = answer.replace(/[*_#`>]/g, "").replace(/\n{3,}/g, "\n\n");
 
